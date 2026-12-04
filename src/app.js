@@ -74,6 +74,7 @@ app.get('/health', (req, res) => {
 app.use('/api/plans', plansRouter);
 app.use('/api/orders', ordersRouter);
 app.use('/api/entitlements', subscriptionRoutes);
+app.use('/api/subscriptions', subscriptionRoutes);
 app.use('/api/billing', billingRoutes);
 app.use("/api/usage", usageRoutes);
 app.use("/api/payments", paymentRoutes);

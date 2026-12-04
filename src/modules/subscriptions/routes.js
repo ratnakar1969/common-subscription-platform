@@ -106,4 +106,115 @@ router.post('/check', authenticateProduct, async (req, res) => {
   }
 });
 
+// POST /api/subscriptions/:subscriptionId/cancel
+router.post('/:subscriptionId/cancel', authenticateProduct, async (req, res) => {
+  const { subscriptionId } = req.params;
+  const { externalUserId, reason } = req.body ?? {};
+
+  if (
+    typeof externalUserId !== 'string' ||
+    externalUserId.trim().length === 0
+  ) {
+    return res.status(400).json({
+      error: 'externalUserId is required',
+    });
+  }
+
+  if (
+    reason !== undefined &&
+    reason !== null &&
+    typeof reason !== 'string'
+  ) {
+    return res.status(400).json({
+      error: 'reason must be a string',
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `UPDATE subscriptions
+       SET
+         cancel_at_period_end = TRUE,
+         cancelled_at = NOW(),
+         cancellation_effective_at = expires_at,
+         cancellation_reason = $4
+       WHERE id = $1
+         AND product_id = $2
+         AND external_user_id = $3
+         AND status = 'active'
+         AND starts_at <= NOW()
+         AND expires_at > NOW()
+         AND cancel_at_period_end = FALSE
+       RETURNING
+         id,
+         status,
+         starts_at,
+         expires_at,
+         cancelled_at,
+         cancellation_effective_at,
+         cancel_at_period_end`,
+      [
+        subscriptionId,
+        req.product.id,
+        externalUserId.trim(),
+        reason?.trim() || null
+      ]
+    );
+
+    if (result.rowCount === 0) {
+      const existing = await pool.query(
+        `SELECT
+           id,
+           status,
+           expires_at,
+           cancel_at_period_end,
+           cancelled_at,
+           cancellation_effective_at
+         FROM subscriptions
+         WHERE id = $1
+           AND product_id = $2
+           AND external_user_id = $3`,
+        [
+          subscriptionId,
+          req.product.id,
+          externalUserId.trim()
+        ]
+      );
+
+      if (existing.rowCount === 0) {
+        return res.status(404).json({
+          error: 'Subscription not found',
+        });
+      }
+
+      const subscription = existing.rows[0];
+
+      if (subscription.cancel_at_period_end) {
+        return res.status(200).json({
+          success: true,
+          message: 'Subscription cancellation is already scheduled',
+          subscription
+        });
+      }
+
+      return res.status(409).json({
+        error: 'Subscription is not eligible for cancellation',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Subscription cancellation scheduled successfully',
+      subscription: result.rows[0]
+    });
+
+  } catch (error) {
+    console.error('Subscription cancellation failed:', error.message);
+
+    return res.status(500).json({
+      error: 'Unable to cancel subscription',
+    });
+  }
+});
+
 export default router;
