@@ -7,7 +7,8 @@ const router = Router();
 
 /**
  * Shared cancellation logic.
- * Used by both subscriptionId and externalUserId APIs.
+ * Stores cancellation information in subscription_cancellations.
+ * Does not modify the core subscriptions record.
  */
 const cancelSubscriptionById = async (
   subscriptionId,
@@ -15,94 +16,155 @@ const cancelSubscriptionById = async (
   externalUserId,
   reason
 ) => {
-  const result = await pool.query(
-    `UPDATE subscriptions
-     SET
-       cancel_at_period_end = TRUE,
-       cancelled_at = NOW(),
-       cancellation_effective_at = expires_at,
-       cancellation_reason = $4
-     WHERE id = $1
-       AND product_id = $2
-       AND external_user_id = $3
-       AND status = 'active'
-       AND starts_at <= NOW()
-       AND expires_at > NOW()
-       AND cancel_at_period_end = FALSE
-     RETURNING
-       id,
-       status,
-       starts_at,
-       expires_at,
-       cancelled_at,
-       cancellation_effective_at,
-       cancel_at_period_end`,
-    [
-      subscriptionId,
-      productId,
-      externalUserId,
-      reason?.trim() || null
-    ]
-  );
+  const client = await pool.connect();
 
-  if (result.rowCount > 0) {
+  try {
+    await client.query('BEGIN');
+
+    // Lock the subscription row to prevent concurrent cancellation requests.
+    const subscriptionResult = await client.query(
+      `SELECT
+         id,
+         status,
+         starts_at,
+         expires_at,
+         (status = 'active'
+          AND starts_at <= NOW()
+          AND expires_at > NOW()) AS eligible
+       FROM subscriptions
+       WHERE id = $1
+         AND product_id = $2
+         AND external_user_id = $3
+       FOR UPDATE`,
+      [subscriptionId, productId, externalUserId]
+    );
+
+    if (subscriptionResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+
+      return {
+        statusCode: 404,
+        body: { error: 'Subscription not found' }
+      };
+    }
+
+    const subscription = subscriptionResult.rows[0];
+
+    // Check whether a cancellation has already been scheduled.
+    const existingCancellation = await client.query(
+      `SELECT
+         id,
+         cancellation_type,
+         cancellation_status,
+         requested_at,
+         effective_at,
+         cancellation_reason,
+         processed_at
+       FROM subscription_cancellations
+       WHERE subscription_id = $1
+       ORDER BY requested_at DESC
+       LIMIT 1`,
+      [subscriptionId]
+    );
+
+    if (
+      subscription.eligible &&
+      existingCancellation.rowCount > 0 &&
+      existingCancellation.rows[0].cancellation_status === 'SCHEDULED'
+    ) {
+      const cancellation = existingCancellation.rows[0];
+
+      await client.query('COMMIT');
+
+      return {
+        statusCode: 200,
+        body: {
+          success: true,
+          message: 'Subscription cancellation is already scheduled',
+          subscription: {
+            id: subscription.id,
+            status: subscription.status,
+            starts_at: subscription.starts_at,
+            expires_at: subscription.expires_at,
+            cancelled_at: cancellation.requested_at,
+            cancellation_effective_at: cancellation.effective_at,
+            cancel_at_period_end:
+              cancellation.cancellation_type === 'END_OF_PERIOD'
+          }
+        }
+      };
+    }
+
+    // Subscription must currently be active and valid.
+    if (!subscription.eligible) {
+      await client.query('ROLLBACK');
+
+      return {
+        statusCode: 409,
+        body: {
+          error: 'Subscription is not eligible for cancellation'
+        }
+      };
+    }
+
+    // Create a new cancellation record.
+    const cancellationResult = await client.query(
+      `INSERT INTO subscription_cancellations (
+         subscription_id,
+         cancellation_type,
+         cancellation_status,
+         requested_at,
+         effective_at,
+         cancellation_reason
+       )
+       VALUES (
+         $1,
+         'END_OF_PERIOD',
+         'SCHEDULED',
+         NOW(),
+         $2,
+         $3
+       )
+       RETURNING
+         id,
+         requested_at,
+         effective_at,
+         cancellation_reason`,
+      [
+        subscriptionId,
+        subscription.expires_at,
+        reason?.trim() || null
+      ]
+    );
+
+    const cancellation = cancellationResult.rows[0];
+
+    await client.query('COMMIT');
+
     return {
       statusCode: 200,
       body: {
         success: true,
         message: 'Subscription cancellation scheduled successfully',
-        subscription: result.rows[0]
+        subscription: {
+          id: subscription.id,
+          status: subscription.status,
+          starts_at: subscription.starts_at,
+          expires_at: subscription.expires_at,
+          cancelled_at: cancellation.requested_at,
+          cancellation_effective_at: cancellation.effective_at,
+          cancel_at_period_end: true
+        }
       }
     };
+
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+
+  } finally {
+    client.release();
   }
-
-  // Check whether cancellation was already scheduled.
-  const existing = await pool.query(
-    `SELECT
-       id,
-       status,
-       expires_at,
-       cancel_at_period_end,
-       cancelled_at,
-       cancellation_effective_at
-     FROM subscriptions
-     WHERE id = $1
-       AND product_id = $2
-       AND external_user_id = $3`,
-    [subscriptionId, productId, externalUserId]
-  );
-
-  if (existing.rowCount === 0) {
-    return {
-      statusCode: 404,
-      body: {
-        error: 'Subscription not found'
-      }
-    };
-  }
-
-  const subscription = existing.rows[0];
-
-  if (
-    subscription.status === 'active' &&
-    subscription.cancel_at_period_end
-  ) {
-    return {
-      statusCode: 200,
-      body: {
-        success: true,
-        message: 'Subscription cancellation is already scheduled',
-        subscription
-      }
-    };
-  }
-
-  return {
-    statusCode: 409,
-    body: {
-      error: 'Subscription is not eligible for cancellation'
-    }
-  };
 };
 
 
@@ -243,7 +305,6 @@ router.post('/cancel', authenticateProduct, async (req, res) => {
     const userId = externalUserId.trim();
     const productId = req.product.id;
 
-    // Find all currently active subscriptions for this product/user.
     const activeSubscriptions = await pool.query(
       `SELECT id
        FROM subscriptions
@@ -267,11 +328,8 @@ router.post('/cancel', authenticateProduct, async (req, res) => {
       });
     }
 
-    const subscriptionId = activeSubscriptions.rows[0].id;
-
-    // Reuse the shared cancellation logic.
     const result = await cancelSubscriptionById(
-      subscriptionId,
+      activeSubscriptions.rows[0].id,
       productId,
       userId,
       reason
